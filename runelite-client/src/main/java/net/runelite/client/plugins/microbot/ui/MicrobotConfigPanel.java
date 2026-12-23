@@ -695,12 +695,22 @@ class MicrobotConfigPanel extends MicrobotPluginPanel {
             configManager.setConfiguration(cd.getGroup().value(), cid.getItem().keyName(), dezerialized);
             configManager.sendConfig();
         }
+        InventorySetup selected = null;
         for (InventorySetup setup : setups) {
             if (setup.getName().equals(dezerialized.getName())) {
-                box.setSelectedItem(setup);
+                selected = setup;
                 break;
             }
         }
+        // The stored setup no longer exists (renamed, deleted, or the empty "default"): the box shows
+        // its first entry, and re-picking that entry fires no change, so the script kept loading the
+        // stale setup - an empty one banks all food. Store what the box shows.
+        if (selected == null) {
+            selected = setups.get(0);
+            configManager.setConfiguration(cd.getGroup().value(), cid.getItem().keyName(), selected);
+            configManager.sendConfig();
+        }
+        box.setSelectedItem(selected);
 
         // 3) Listen for changes
         box.addItemListener(e ->

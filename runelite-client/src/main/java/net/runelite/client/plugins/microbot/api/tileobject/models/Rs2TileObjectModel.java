@@ -47,7 +47,21 @@ public class Rs2TileObjectModel implements TileObject, IEntity {
 
     public Rs2TileObjectModel(TileObject tileObject) {
         this.tileObject = tileObject;
-        this.tileObjectType = TileObjectType.GENERIC;
+        // Callers holding a List<TileObject> (e.g. Rs2TileObjectModel::new over QuestHelper's
+        // ObjectStep.getObjects()) land here even for a GameObject. Typing it GENERIC made click()
+        // send the centre tile of a multi-tile object (stairs) instead of its corner, and the game
+        // silently ignored the interaction.
+        if (tileObject instanceof GameObject) {
+            this.tileObjectType = TileObjectType.GAME;
+        } else if (tileObject instanceof WallObject) {
+            this.tileObjectType = TileObjectType.WALL;
+        } else if (tileObject instanceof DecorativeObject) {
+            this.tileObjectType = TileObjectType.DECORATIVE;
+        } else if (tileObject instanceof GroundObject) {
+            this.tileObjectType = TileObjectType.GROUND;
+        } else {
+            this.tileObjectType = TileObjectType.GENERIC;
+        }
     }
 
     @Getter

@@ -457,6 +457,9 @@ val shadowJar = tasks.register<Jar>("shadowJar") {
     dependsOn(configurations.runtimeClasspath)
     manifest {
         attributes["Main-Class"] = "net.runelite.client.RuneLite"
+        // Dev hot reload: java -javaagent:<this jar>=<classes dir> -jar <this jar>
+        attributes["Premain-Class"] = "net.runelite.client.plugins.microbot.hotswap.HotSwapAgent"
+        attributes["Can-Redefine-Classes"] = "true"
         // Allows OSXFullScreenAdapter (which extends com.apple.eawt.FullScreenAdapter)
         // to load when launched via `java -jar`. JVM still requires --add-opens to
         // actually subclass the sealed class; manifest covers reflection access.

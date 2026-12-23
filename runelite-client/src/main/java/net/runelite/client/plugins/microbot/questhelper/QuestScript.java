@@ -1,5 +1,6 @@
 package net.runelite.client.plugins.microbot.questhelper;
 
+import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.*;
 import net.runelite.api.coords.LocalPoint;
 import net.runelite.api.coords.WorldPoint;
@@ -44,6 +45,7 @@ import net.runelite.client.plugins.microbot.api.tileitem.models.Rs2TileItemModel
 import java.awt.*;
 import java.awt.event.KeyEvent;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -53,16 +55,27 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.swing.JOptionPane;
 import javax.swing.SwingUtilities;
 import org.slf4j.event.Level;
 import net.runelite.api.coords.WorldArea;
 
+@Slf4j
 public class QuestScript extends Script {
     public static double version = 0.3;
 
     private static final long MISSING_REQUIREMENT_NOTIFY_INTERVAL_MS = 10_000L;
+    private static final int NPC_DIRECT_CLICK_DISTANCE = 15;
+    private static final int NPC_ALWAYS_CLICK_DISTANCE = 2;
+    /** An NPC this close with a clear line of sight is clicked directly. */
+    private static final int NPC_SIGHT_CLICK_DISTANCE = 10;
+    private static final int APPROACH_TILE_CANDIDATES = 6;
+    /** How far a substitute staircase or ladder may be from the player. */
+    private static final int CLIMB_SUBSTITUTE_RADIUS = 25;
+    /** A substitute this close and in sight is used even when the reachability check says no. */
+    private static final int CLIMB_SUBSTITUTE_SIGHT_RADIUS = 8;
     private static final Map<Integer, Long> lastMissingRequirementNotice = new HashMap<>();
 
     public static List<ItemRequirement> itemRequirements = new ArrayList<>();
@@ -83,6 +96,17 @@ public class QuestScript extends Script {
     private QuestHelperPlugin mQuestPlugin;
     private static Set<Integer> npcsHandled = new HashSet<>();
     private static Set<Long> objectsHandeled = new HashSet<>();
+    /**
+     * Targets whose direct click recently did nothing (shut door, "I can't reach that!"). Anything else
+     * close by is clicked straight away and the game walks to it; only these go through the walker.
+     */
+    // Not final, created lazily: a hot-reloaded class gets new static fields without running their
+    // initialisers, so an initialised field would be null in a running client
+    private static Map<Integer, Long> npcClickFailedAt;
+    private static Map<Long, Long> objectClickFailedAt;
+    private static final long DIRECT_CLICK_RETRY_MS = 20_000;
+    private static final int DIRECT_CLICK_EFFECT_MS = 3000;
+    private static final int OBJECT_DIRECT_CLICK_DISTANCE = 15;
 
     private int heldTrackingQuestId = -1;
     private final Set<Integer> everHeldItemRequirementIds = new HashSet<>();
@@ -98,6 +122,9 @@ public class QuestScript extends Script {
      */
     private long dialogueCooldownEndsAt = 0;
 
+    private String lastTrace;
+    private String lastFailure;
+
 
 
     public boolean run(QuestHelperConfig config, QuestHelperPlugin mQuestPlugin) {
@@ -107,10 +134,10 @@ public class QuestScript extends Script {
 
         mainScheduledFuture = scheduledExecutorService.scheduleWithFixedDelay(() -> {
             try {
-                if (!config.startStopQuestHelper()) return;
+                if (!config.startStopQuestHelper()) { trace("idle: start/stop toggle is off"); return; }
                 if (!Microbot.isLoggedIn()) return;
-                if (!super.run()) return;
-                if (getQuestHelperPlugin().getSelectedQuest() == null) return;
+                if (!super.run()) { trace("idle: paused by a blocking event, a pause or manual input"); return; }
+                if (getQuestHelperPlugin().getSelectedQuest() == null) { trace("idle: no quest selected"); return; }
 
                 if (Rs2Player.isAnimating())
                     Rs2Player.waitForAnimation();
@@ -133,6 +160,7 @@ public class QuestScript extends Script {
 
                         for (var dialogChoice : dialogChoices) {
                             if (dialogChoice.getText().endsWith(choice.getChoice())) {
+                                trace("dialogue choice: " + choice.getChoice());
                                 Rs2Keyboard.keyPress(dialogChoice.getOnKeyListener()[7].toString().charAt(0));
                                 return;
                             }
@@ -180,6 +208,7 @@ public class QuestScript extends Script {
                 }
                 if (questLogic != null) {
                     if (!questLogic.executeCustomLogic()) {
+                        trace("quest-specific logic (" + questLogic.getClass().getSimpleName() + ") handled the tick");
                         return;
                     }
                 }
@@ -218,33 +247,40 @@ public class QuestScript extends Script {
                     }
 
                     if (Rs2Dialogue.isInDialogue() && dialogueStartedStep == questStep) {
+                        trace("continuing dialogue");
                         Rs2Walker.clearWalkingRoute("quest-helper:dialogue-space-step");
                         Rs2Keyboard.keyPress(KeyEvent.VK_SPACE);
                         return;
                     } else {
                         if (dialogueStartedStep != null) {
-                            dialogueCooldownEndsAt = System.currentTimeMillis() + Rs2Random.between(4000, 7000);
+                            // Cutscenes are caught separately (varbit 4606 below); this only bridges the
+                            // gap between dialogue exchanges, so it stays short.
+                            dialogueCooldownEndsAt = System.currentTimeMillis() + Rs2Random.between(600, 1500);
                         }
                         dialogueStartedStep = null;
                     }
 
                     if (System.currentTimeMillis() < dialogueCooldownEndsAt) {
+                        trace("short pause after dialogue");
                         return;
                     }
 
                     boolean isInCutscene = Microbot.getVarbitValue(4606) > 0;
                     if (isInCutscene) {
+                        trace("waiting for cutscene");
                         if (Rs2PathApi.getMarker() != null)
                             Rs2PathApi.exit();
                         return;
                     }
 
 					if (questStep instanceof DetailedQuestStep && handleRequirements((DetailedQuestStep) questStep)) {
+						trace("equipping a required item");
 						sleep(500, 1000);
 						return;
 					}
 
 					if (questStep instanceof DetailedQuestStep && shouldObtainMissingItems() && handleMissingItemRequirements((DetailedQuestStep) questStep)) {
+						trace("obtaining missing items");
 						return;
 					}
 
@@ -255,12 +291,12 @@ public class QuestScript extends Script {
 					if (questStep instanceof DetailedQuestStep && !(questStep instanceof NpcStep || questStep instanceof ObjectStep || questStep instanceof DigStep)) {
                         boolean result = applyDetailedQuestStep((DetailedQuestStep) selectedQuest.getCurrentStep().getActiveStep());
                         if (result) {
-                            sleepUntil(() -> Rs2Player.isInteracting() || Rs2Player.isMoving() || Rs2Player.isAnimating() || Rs2Dialogue.isInDialogue(), 500);
-                            sleepUntil(() -> !Rs2Player.isInteracting() && !Rs2Player.isMoving() && !Rs2Player.isAnimating());
+                            waitForActionToSettle();
                             return;
                         }
                     }
 
+                    trace("step " + (questStep == null ? "none" : questStep.getClass().getSimpleName() + ": " + String.join(" ", questStep.getText())));
                     if (selectedQuest.getCurrentStep() instanceof ConditionalStep) {
                         QuestStep conditionalStep = selectedQuest.getCurrentStep().getActiveStep();
                         applyStep(conditionalStep);
@@ -274,13 +310,16 @@ public class QuestScript extends Script {
                         applyPuzzleStep((PuzzleStep) selectedQuest.getCurrentStep());
                     }
 
-                    sleepUntil(() -> Rs2Player.isInteracting() || Rs2Player.isMoving() || Rs2Player.isAnimating() || Rs2Dialogue.isInDialogue(), 500);
-                    sleepUntil(() -> !Rs2Player.isInteracting() && !Rs2Player.isMoving() && !Rs2Player.isAnimating());
+                    waitForActionToSettle();
                 }
 
             } catch (Exception ex) {
-                System.out.println(ex.getMessage());
-                ex.printStackTrace(System.out);
+                // Previously printed to System.out only, so a failure on every tick never reached the log.
+                String failure = ex.getClass().getSimpleName() + ": " + ex.getMessage();
+                if (!failure.equals(lastFailure)) {
+                    lastFailure = failure;
+                    log.warn("Quest helper tick failed: {}", failure, ex);
+                }
             }
         }, 0, Rs2Random.between(400, 1000), TimeUnit.MILLISECONDS);
         return true;
@@ -1283,7 +1322,9 @@ public class QuestScript extends Script {
         List<Rs2NpcModel> npcs = step.getNpcs().stream()
                 .map(Rs2NpcModel::new)
                 .collect(Collectors.toList());
-        Rs2NpcModel npc = npcs.stream().findFirst().orElse(null);
+        Rs2NpcModel npc = npcs.stream()
+                .min(Comparator.comparingInt(Rs2NpcModel::getDistanceFromPlayer))
+                .orElse(null);
 
         if (step.isAllowMultipleHighlights()) {
             npc = npcs.stream()
@@ -1294,11 +1335,17 @@ public class QuestScript extends Script {
                             .orElse(null));
         }
 
-        // canReach() pathfinds through closed doors (the walker opens them en route), so canReach==true
-        // doesn't mean a direct click will succeed. Require line-of-sight too, or we walk instead.
-        if (npc != null && npc.getLocalLocation() != null && Rs2Camera.isTileOnScreen(npc.getLocalLocation())
-                && (Microbot.getClient().isInInstancedRegion() || (Rs2Walker.canReach(npc.getWorldLocation()) && npc.hasLineOfSight()))) {
+        // A nearby NPC that can be walked to over the live collision map (a shut door blocks it,
+        // unlike Rs2Walker.canReach which plans through doors) is clicked directly: turn the camera
+        // to it rather than walking over.
+        if (npc != null && npc.getLocalLocation() != null
+                && (Microbot.getClient().isInInstancedRegion() || isNpcDirectlyClickable(npc)
+                || npc.getDistanceFromPlayer() <= NPC_DIRECT_CLICK_DISTANCE && !recentlyFailed(npcClickFailedAt(), npc.getIndex()))) {
+            final WorldPoint beforeClick = Rs2Player.getWorldLocation();
             Rs2Walker.clearWalkingRoute("quest-helper:npc-step-visible-interact");
+            if (!Rs2Camera.isTileOnScreen(npc.getLocalLocation())) {
+                Rs2Camera.turnTo(npc);
+            }
 
             if (step.getText().stream().anyMatch(x -> x.toLowerCase().contains("kill"))) {
                 if (!Rs2Combat.inCombat()) {
@@ -1336,46 +1383,79 @@ public class QuestScript extends Script {
                 Rs2Inventory.use(itemId);
                 npc.click("");
             } else {
-                npc.click(chooseCorrectNPCOption(step, npc));
+                String action = chooseCorrectNPCOption(step, npc);
+                Microbot.log("Quest helper: '" + action + "' on " + npc.getName() + " at " + npc.getWorldLocation()
+                        + " (" + npc.getDistanceFromPlayer() + " tiles)", Level.INFO);
+                npc.click(action);
+            }
+
+            if (!clickTookEffect(beforeClick)) {
+                npcClickFailedAt().put(npc.getIndex(), System.currentTimeMillis());
+                trace("clicking " + npc.getName() + " did nothing (out of reach?), walking there instead");
+                return false;
             }
 
             if (step.isAllowMultipleHighlights()) {
                 npcsHandled.add(npc.getIndex());
                 sleepUntil(Rs2Dialogue::isInDialogue);
             }
-        } else if (npc != null && npc.getLocalLocation() != null && !Rs2Camera.isTileOnScreen(npc.getLocalLocation())) {
-            Rs2Walker.walkTo(npc.getWorldLocation(), 2);
-        } else if (npc != null && (!npc.hasLineOfSight() || !Rs2Walker.canReach(npc.getWorldLocation()))) {
-            Rs2Walker.walkTo(npc.getWorldLocation(), 2);
+        } else if (npc != null) {
+            // NPCs wander: walking to where it stood would finish the walk before talking. The walker
+            // (which opens doors on the way) stops as soon as the NPC, wherever it is now, is clickable.
+            final int npcIndex = npc.getIndex();
+            Rs2Walker.walkUntil(npc.getWorldLocation(), 2, () -> {
+                Rs2NpcModel current = Microbot.getRs2NpcCache().query()
+                        .where(x -> x.getIndex() == npcIndex)
+                        .first();
+                return current != null && isNpcDirectlyClickable(current);
+            });
         } else {
             if (step.getDefinedPoint().getWorldPoint().distanceTo(Rs2Player.getWorldLocation()) > 3) {
                 Rs2Walker.walkTo(step.getDefinedPoint().getWorldPoint(), 2);
                 return false;
             }
+            trace("NPC step: Quest Helper has not found the NPC near " + step.getDefinedPoint().getWorldPoint());
         }
         return true;
     }
 
 
     public boolean applyObjectStep(ObjectStep step) {
-        Rs2TileObjectModel object = step.getObjects().stream()
-                .filter(Objects::nonNull)
-                .map(Rs2TileObjectModel::new)
-                .findFirst().orElse(null);
         var itemId = step.getIconItemID();
 
         List<Rs2TileObjectModel> stepObjects = step.getObjects().stream()
                 .filter(Objects::nonNull)
                 .map(Rs2TileObjectModel::new)
                 .collect(Collectors.toList());
+        Rs2TileObjectModel object = stepObjects.stream()
+                .min(Comparator.comparing(x -> Rs2Player.getWorldLocation().distanceTo(x.getWorldLocation())))
+                .orElse(null);
 
-        if (stepObjects.size() > 1) {
+        // Rotating through not-yet-handled objects suits steps like "search the crates", but a
+        // staircase or ladder step lists every staircase in the building: rotating would send the
+        // player from one staircase to the next. Those always use the nearest one.
+        if (stepObjects.size() > 1 && !isClimbStep(step)) {
             object = stepObjects.stream()
                     .filter(x -> !objectsHandeled.contains(x.getHash()))
                     .findFirst()
                     .orElseGet(() -> stepObjects.stream()
                             .min(Comparator.comparing(x -> Rs2Player.getWorldLocation().distanceTo(x.getWorldLocation())))
                             .orElse(null));
+        }
+
+        // The step names one specific staircase or ladder. When it is out of the scene or can't be
+        // routed to on this floor, the walker is sent to the blocked stair tile and loops on the
+        // sealed-goal retarget (Rune Mysteries: south staircase on Lumbridge F1 while standing at the
+        // north one). Any reachable climb object on this floor going the same way does the job.
+        // The live reachability check and the pathfinder can disagree, so "unroutable" means the
+        // walker found no approach tile, whatever isReachable says.
+        if (object == null
+                || Rs2Player.getWorldLocation().distanceTo2D(object.getWorldLocation()) > 1 && !hasLineOfSightToObject(object)
+                && approachTile(object.getWorldLocation()).equals(object.getWorldLocation())) {
+            Rs2TileObjectModel substitute = findClimbSubstitute(step);
+            if (substitute != null) {
+                return useClimbSubstitute(step, substitute);
+            }
         }
 
         if (object != null && unreachableTarget) {
@@ -1401,28 +1481,34 @@ public class QuestScript extends Script {
             return false;
         }
 
+        // A shut door between us and the object: a click would only walk to the door and fail with
+        // "I can't reach that!". The live-collision check sees the door; the walker opens it.
+        if (object != null && !Microbot.getClient().isInInstancedRegion()
+                && Rs2Player.getWorldLocation().distanceTo2D(object.getWorldLocation()) > 2
+                && !object.isReachable()) {
+            WorldPoint beside = approachTile(object.getWorldLocation());
+            Microbot.log("Quest helper: " + object.getName() + " at " + object.getWorldLocation()
+                    + " is not reachable directly (door?), walking to " + beside, Level.INFO);
+            Rs2Walker.walkTo(beside, 1);
+            return false;
+        }
+
         // Walk first when more than one tile away AND the target is either unreachable or not in line of
         // sight. canReach() can still return true with a closed door between us; routing through the
         // walker lets it open the door before we try to interact.
-        if (step.getDefinedPoint().getWorldPoint() != null && Rs2Player.getWorldLocation().distanceTo2D(step.getDefinedPoint().getWorldPoint()) > 1
+        // A close object on screen is clicked directly and the game walks there; walking first to a
+        // tile beside it only wasted a trip. The walker is the fallback once a click did nothing.
+        boolean clickDirectly = object != null && object.getLocalLocation() != null
+                && Rs2Player.getWorldLocation().distanceTo2D(object.getWorldLocation()) <= OBJECT_DIRECT_CLICK_DISTANCE
+                && Rs2Camera.isTileOnScreen(object.getLocalLocation())
+                && !recentlyFailed(objectClickFailedAt(), object.getHash());
+        if (!clickDirectly && step.getDefinedPoint().getWorldPoint() != null && Rs2Player.getWorldLocation().distanceTo2D(step.getDefinedPoint().getWorldPoint()) > 1
                 && (object == null || !Rs2Walker.canReach(object.getWorldLocation()) || !hasLineOfSightToObject(object))) {
-            WorldPoint targetTile = null;
             WorldPoint stepLocation = object == null ? step.getDefinedPoint().getWorldPoint() : object.getWorldLocation();
-            int radius = 0;
-            while (targetTile == null) {
-                if (mainScheduledFuture.isCancelled())
-                    break;
-                radius++;
-                Rs2TileObjectModel finalObject = object;
-                targetTile = Rs2Tile.getWalkableTilesAroundTile(stepLocation, radius)
-                        .stream().filter(x -> hasLineOfSightFrom(x, finalObject))
-                        .sorted(Comparator.comparing(x -> x.distanceTo(Rs2Player.getWorldLocation()))).findFirst().orElse(null);
+            WorldPoint targetTile = approachTile(stepLocation);
+            trace("walking to " + targetTile + " next to " + stepLocation);
 
-                if (radius > 10 && targetTile == null)
-                    targetTile = stepLocation;
-            }
-
-            Rs2Walker.walkTo(targetTile, 3);
+            Rs2Walker.walkTo(targetTile, object == null ? 3 : 1);
 
             var activeRoute = Rs2PathApi.getActiveRouteStatus();
             if (activeRoute.isPresent()) {
@@ -1436,15 +1522,23 @@ public class QuestScript extends Script {
 
         if (hasLineOfSightToObject(object) || object != null && (Rs2Camera.isTileOnScreen(object.getLocalLocation()) || object.getCanvasLocation() != null)) {
             Rs2Walker.clearWalkingRoute("quest-helper:object-step-interact");
+            final WorldPoint beforeClick = Rs2Player.getWorldLocation();
 
-            if (itemId == -1)
-                object.click(chooseCorrectObjectOption(step, object));
-            else {
+            if (itemId == -1) {
+                String action = chooseCorrectObjectOption(step, object);
+                Microbot.log("Quest helper: '" + action + "' on " + object.getName() + " " + object.getId()
+                        + " at " + object.getWorldLocation() + " for: " + String.join(" ", step.getText()), Level.INFO);
+                object.click(action);
+            } else {
                 Rs2Inventory.use(itemId);
                 object.click("");
             }
 
-            sleepUntil(() -> Rs2Player.isMoving() || Rs2Player.isAnimating());
+            if (!clickTookEffect(beforeClick)) {
+                objectClickFailedAt().put(object.getHash(), System.currentTimeMillis());
+                trace("clicking " + object.getName() + " did nothing (out of reach?), walking there instead");
+                return false;
+            }
             sleep(100);
             sleepUntil(() -> !Rs2Player.isMoving() && !Rs2Player.isAnimating());
             objectsHandeled.add(object.getHash());
@@ -1495,9 +1589,18 @@ public class QuestScript extends Script {
             actions = objComp.getActions();
         }
 
-        for (var action : actions) {
-            if (action != null && step.getText().stream().anyMatch(x -> x.toLowerCase().contains(action.toLowerCase())))
-                return action;
+        String matched = matchActionInText(step, actions);
+        if (matched != null)
+            return matched;
+
+        // Stairs and ladders: "Go up the staircase" names no action, so the default left-click
+        // (often Climb-up) would be picked even when the step goes down.
+        String direction = climbDirection(step);
+        if (direction != null) {
+            for (var action : actions) {
+                if (action != null && normalizeAction(action).contains(direction))
+                    return action;
+            }
         }
 
         // Fallback: first non-empty action (the object's default left-click).
@@ -1507,6 +1610,268 @@ public class QuestScript extends Script {
         }
 
         return "";
+    }
+
+    /**
+     * A walkable tile beside {@code location} that the pathfinder can actually route to (doors
+     * included). The nearest walkable tile, or one with line of sight, can lie on the far side of a
+     * wall; the walker then proves it sealed and stands still. Falls back to the location itself,
+     * for which the walker finds the reachable rim on its own.
+     */
+    private static WorldPoint approachTile(WorldPoint location) {
+        WorldPoint player = Rs2Player.getWorldLocation();
+        List<WorldPoint> candidates = Rs2Tile.getWalkableTilesAroundTile(location, 2).stream()
+                .filter(tile -> !tile.equals(location))
+                .sorted(Comparator.comparing((WorldPoint tile) -> tile.distanceTo(location))
+                        .thenComparing(tile -> tile.distanceTo(player)))
+                .limit(APPROACH_TILE_CANDIDATES)
+                .collect(Collectors.toList());
+        for (WorldPoint candidate : candidates) {
+            if (candidate.equals(player)) {
+                return candidate;
+            }
+            List<WorldPoint> path = Rs2Walker.getWalkPath(candidate);
+            if (path != null && !path.isEmpty() && path.get(path.size() - 1).equals(candidate)) {
+                return candidate;
+            }
+        }
+        return location;
+    }
+
+    /** Logs why the tick ended, once per change, so a script that stands still can be diagnosed. */
+    private void trace(String reason) {
+        if (!reason.equals(lastTrace)) {
+            lastTrace = reason;
+            Microbot.log("Quest helper: " + reason, Level.INFO);
+        }
+    }
+
+    /**
+     * Waits for the action just issued to start and finish. "Interacting" is deliberately not part of
+     * the idle check: the player stays targeted on an NPC after talking to it, or while following one
+     * that wandered off after a missed click, which held every tick to the full timeout. A dialogue
+     * opening ends the wait at once so the next tick can answer it.
+     */
+    private void waitForActionToSettle() {
+        sleepUntil(() -> Rs2Player.isMoving() || Rs2Player.isAnimating() || Rs2Dialogue.isInDialogue(), 600);
+        sleepUntil(() -> Rs2Dialogue.isInDialogue() || (!Rs2Player.isMoving() && !Rs2Player.isAnimating()), 3000);
+    }
+
+    /**
+     * Whether to click the NPC now rather than walk. Right beside it, always: the walker considers
+     * itself arrived there, so refusing would leave the step doing nothing (NPCs behind a desk or
+     * counter fail both checks below yet are talked to fine). Further away, a tile next to it must be
+     * reachable over the client's live collision flags; shut doors block that flood fill, so an NPC
+     * behind one is walked to (the walker opens the door) instead of clicked.
+     */
+    private static Map<Integer, Long> npcClickFailedAt() {
+        if (npcClickFailedAt == null) {
+            npcClickFailedAt = new HashMap<>();
+        }
+        return npcClickFailedAt;
+    }
+
+    private static Map<Long, Long> objectClickFailedAt() {
+        if (objectClickFailedAt == null) {
+            objectClickFailedAt = new HashMap<>();
+        }
+        return objectClickFailedAt;
+    }
+
+    private static <K> boolean recentlyFailed(Map<K, Long> failedAt, K key) {
+        Long at = failedAt.get(key);
+        return at != null && System.currentTimeMillis() - at < DIRECT_CLICK_RETRY_MS;
+    }
+
+    /** Whether a click visibly started something: walking, an animation, dialogue or a floor change. */
+    private static boolean clickTookEffect(WorldPoint before) {
+        return sleepUntil(() -> Rs2Player.isMoving() || Rs2Player.isAnimating() || Rs2Dialogue.isInDialogue()
+                || !before.equals(Rs2Player.getWorldLocation()), DIRECT_CLICK_EFFECT_MS);
+    }
+
+    private static boolean hasLineOfSight(WorldPoint from, WorldPoint to) {
+        WorldView worldView = Microbot.getClient().getTopLevelWorldView();
+        return worldView != null && from.toWorldArea().hasLineOfSightTo(worldView, to.toWorldArea());
+    }
+
+    private static boolean isNpcDirectlyClickable(Rs2NpcModel npc) {
+        WorldPoint npcLocation = npc.getWorldLocation();
+        WorldPoint playerLocation = Rs2Player.getWorldLocation();
+        if (npcLocation == null || playerLocation == null || npcLocation.getPlane() != playerLocation.getPlane()) {
+            return false;
+        }
+        int distance = npc.getDistanceFromPlayer();
+        if (distance <= NPC_ALWAYS_CLICK_DISTANCE) {
+            return true;
+        }
+        if (distance > NPC_DIRECT_CLICK_DISTANCE) {
+            return false;
+        }
+        // In plain sight (walls and shut doors block line of sight, an opened door doesn't): the game
+        // walks to the NPC itself on click. The tile flood below said no for Aubury across his shop,
+        // and the script chased him tile by tile instead of talking.
+        if (distance <= NPC_SIGHT_CLICK_DISTANCE && hasLineOfSight(playerLocation, npcLocation)) {
+            return true;
+        }
+        Map<WorldPoint, Integer> reachable = Rs2Tile.getReachableTilesFromTile(playerLocation, NPC_DIRECT_CLICK_DISTANCE + 2);
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dy = -1; dy <= 1; dy++) {
+                WorldPoint beside = npcLocation.dx(dx).dy(dy);
+                if (beside.equals(playerLocation) || reachable.containsKey(beside)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Longest action named in the step text. Menu actions are hyphenated ("Climb-up") while Quest
+     * Helper text is prose ("Climb up the staircase"), so both sides are compared without hyphens.
+     */
+    private static String matchActionInText(QuestStep step, String[] actions) {
+        if (actions == null || step.getText() == null)
+            return null;
+        String text = step.getText().stream().filter(Objects::nonNull).map(QuestScript::normalizeAction)
+                .collect(Collectors.joining(" "));
+        String best = null;
+        for (var action : actions) {
+            if (action == null || action.isBlank())
+                continue;
+            String normalized = normalizeAction(action);
+            if (text.matches("(?s).*\\b" + Pattern.quote(normalized) + "\\b.*")
+                    && (best == null || normalized.length() > normalizeAction(best).length()))
+                best = action;
+        }
+        return best;
+    }
+
+    /** A step that changes floors via stairs or a ladder. */
+    /**
+     * The nearest reachable staircase or ladder on the player's floor with the same name as the step's
+     * object and the climb action the step needs, or null when the step isn't a climb on this floor.
+     */
+    private Rs2TileObjectModel findClimbSubstitute(ObjectStep step) {
+        WorldPoint player = Rs2Player.getWorldLocation();
+        WorldPoint stepPoint = step.getDefinedPoint() == null ? null : step.getDefinedPoint().getWorldPoint();
+        // Only stairs in the same building are interchangeable: with the step's ladder across the map,
+        // the nearest "Ladder" was a Varrock sewer entrance
+        if (player == null || stepPoint == null || stepPoint.getPlane() != player.getPlane()
+                || player.distanceTo(stepPoint) > 2 * CLIMB_SUBSTITUTE_RADIUS) {
+            return null;
+        }
+
+        ObjectComposition stepComp = Microbot.getClientThread().runOnClientThreadOptional(() -> {
+            ObjectComposition comp = Microbot.getClient().getObjectDefinition(step.getObjectID());
+            return comp != null && comp.getImpostorIds() != null && comp.getImpostor() != null ? comp.getImpostor() : comp;
+        }).orElse(null);
+        if (stepComp == null || stepComp.getName() == null) {
+            trace("climb substitute: no definition for object " + step.getObjectID());
+            return null;
+        }
+        String name = stepComp.getName().replaceAll("<[^>]*>", "");
+        if (!name.toLowerCase().matches(".*\\b(stairs?|staircase|ladder)\\b.*")) {
+            return null;
+        }
+        String action = climbAction(step, stepComp.getActions());
+        if (action == null) {
+            trace("climb substitute: no climb direction for " + name + " " + Arrays.toString(stepComp.getActions()));
+            return null;
+        }
+
+        List<Rs2TileObjectModel> candidates = Microbot.getRs2TileObjectCache().query()
+                .where(o -> o.getName() != null && o.getName().toLowerCase().matches(".*\\b(stairs?|staircase|ladder)\\b.*"))
+                .within(CLIMB_SUBSTITUTE_RADIUS)
+                .toListOnClientThread()
+                .stream()
+                .filter(o -> o.getWorldLocation() != null && o.getWorldLocation().getPlane() == player.getPlane())
+                .filter(o -> o.getWorldLocation().distanceTo(stepPoint) <= CLIMB_SUBSTITUTE_RADIUS)
+                .filter(o -> hasAction(o, action))
+                .sorted(Comparator.comparing(o -> player.distanceTo(o.getWorldLocation())))
+                .collect(Collectors.toList());
+
+        // isReachable can say no for a large staircase whose free side is narrow; clicking it lets the
+        // game path there itself, so a close one in sight is good enough
+        Rs2TileObjectModel choice = candidates.stream()
+                .filter(o -> o.isReachable()
+                        || player.distanceTo(o.getWorldLocation()) <= CLIMB_SUBSTITUTE_SIGHT_RADIUS && hasLineOfSightToObject(o))
+                .findFirst()
+                .orElse(null);
+
+        trace("climb substitute: '" + action + "' near " + player + " -> "
+                + (choice == null ? "none" : choice.getName() + " " + choice.getId() + " at " + choice.getWorldLocation())
+                + " candidates=" + candidates.stream()
+                .map(o -> o.getId() + "@" + o.getWorldLocation().getX() + "," + o.getWorldLocation().getY()
+                        + (o.isReachable() ? " reach" : " noreach") + (hasLineOfSightToObject(o) ? " los" : ""))
+                .collect(Collectors.joining("; ")));
+        return choice;
+    }
+
+    /** The climb action the step needs: from its text, or the object's only climb action. */
+    private static String climbAction(QuestStep step, String[] actions) {
+        if (actions == null) {
+            return null;
+        }
+        List<String> climbActions = Arrays.stream(actions)
+                .filter(a -> a != null && normalizeAction(a).startsWith("climb"))
+                .collect(Collectors.toList());
+        String direction = climbDirection(step);
+        if (direction != null) {
+            return climbActions.stream().filter(a -> normalizeAction(a).contains(direction)).findFirst().orElse(null);
+        }
+        return climbActions.size() == 1 ? climbActions.get(0) : null;
+    }
+
+    private static boolean hasAction(Rs2TileObjectModel object, String action) {
+        ObjectComposition comp = object.getObjectComposition();
+        return comp != null && comp.getActions() != null
+                && Arrays.stream(comp.getActions()).anyMatch(action::equalsIgnoreCase);
+    }
+
+    private boolean useClimbSubstitute(ObjectStep step, Rs2TileObjectModel stairs) {
+        String action = climbAction(step, stairs.getObjectComposition().getActions());
+        // Close by, a click walks there itself: the staircase blocks line of sight to its own anchor
+        // tile, and the walker would be sent at that blocked tile and loop on the sealed retarget
+        if (Rs2Player.getWorldLocation().distanceTo2D(stairs.getWorldLocation()) > CLIMB_SUBSTITUTE_SIGHT_RADIUS
+                && !hasLineOfSightToObject(stairs)) {
+            trace("walking to " + stairs.getName() + " at " + stairs.getWorldLocation()
+                    + " instead of the unreachable one at " + step.getDefinedPoint().getWorldPoint());
+            Rs2Walker.walkTo(approachTile(stairs.getWorldLocation()), 1);
+            return false;
+        }
+
+        Rs2Walker.clearWalkingRoute("quest-helper:climb-substitute");
+        Microbot.log("Quest helper: '" + action + "' on " + stairs.getName() + " at " + stairs.getWorldLocation()
+                + " instead of " + step.getDefinedPoint().getWorldPoint() + " for: " + String.join(" ", step.getText()), Level.INFO);
+        int plane = Rs2Player.getWorldLocation().getPlane();
+        stairs.click(action);
+        sleepUntil(() -> Rs2Player.getWorldLocation().getPlane() != plane, 8000);
+        return Rs2Player.getWorldLocation().getPlane() != plane;
+    }
+
+    private static boolean isClimbStep(QuestStep step) {
+        if (step.getText() == null)
+            return false;
+        String text = step.getText().stream().filter(Objects::nonNull).map(QuestScript::normalizeAction)
+                .collect(Collectors.joining(" "));
+        return text.matches("(?s).*\\b(stairs?|staircase|ladder|climb|upstairs|downstairs)\\b.*");
+    }
+
+    /** "up" or "down" when the step text describes changing floors, otherwise null. */
+    private static String climbDirection(QuestStep step) {
+        if (step.getText() == null)
+            return null;
+        String text = step.getText().stream().filter(Objects::nonNull).map(QuestScript::normalizeAction)
+                .collect(Collectors.joining(" "));
+        boolean up = text.matches("(?s).*\\b(up|upstairs|top floor)\\b.*");
+        boolean down = text.matches("(?s).*\\b(down|downstairs|basement|cellar)\\b.*");
+        if (up == down)
+            return null;
+        return up ? "up" : "down";
+    }
+
+    private static String normalizeAction(String value) {
+        return value.replaceAll("<[^>]*>", "").replace('-', ' ').toLowerCase().trim();
     }
 
     private String chooseCorrectNPCOption(QuestStep step, Rs2NpcModel npc) {

@@ -533,6 +533,10 @@ public class QuestHelperPlugin extends Plugin
 	@Subscribe
 	public void onChatMessage(ChatMessage chatMessage)
 	{
+		if (questScript != null) {
+			// Lets the script notice "I can't reach that!" (e.g. a shut door) instead of re-clicking.
+			questScript.onChatMessage(chatMessage);
+		}
 		if (chatMessage.getMessage().equals("The crate is full of bananas.")) {
 			fullCrate = true;
 		}
